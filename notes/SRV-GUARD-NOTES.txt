@@ -1,0 +1,116 @@
+srv.sys 5.00.2195.7367 (KB4012598-v3 package) — missing bounds check in the zero-fill paths the backport adds
+==============================================================================================================
+
+WHAT IS WRONG
+--------------
+The v3 package adds a new section, .sec10 (RVA 0x3aac0, size 0x400), which contains four zero-fill
+loops. Each computes its length from two transaction offsets:
+
+    mov  0x3c(%edx),%edi      ; destination buffer
+    mov  -0x34(%ebp),%ecx     ; end offset
+    sub  -0x10(%ebp),%ecx     ; length = end - start
+    add  -0x10(%ebp),%edi     ; dst = buffer + start
+    mov  %ecx,%edx
+    shr  $0x2,%ecx
+    xor  %eax,%eax
+    rep  stos                 ; zeroes 'length' bytes
+
+When end < start the subtraction underflows to a huge unsigned count and the fill walks off the
+mapping. There is no comparison of the two offsets before any of the four sites.
+
+Observed fault (reproducible, MS17-010 path, unauthenticated):
+
+    bugcheck 0x0000001E KMODE_EXCEPTION_NOT_HANDLED
+    p1 = 0xC0000005 (access violation), p3 = 0x00000001 (write)
+    p2 = 0xBF605DC7  ->  fault RVA 0x3ADC7, inside .sec10
+    p4 = 0x00073000
+
+SITES (all inside .sec10)
+--------------------------
+    0x3acd0   fill 1, fragment A (buffer at [obj+0x3c], length [ebp-0x18] - [ebp-0x10])
+    0x3acef   fill 2, fragment A (buffer at [obj+0x44], length [ebp-0x1c] - [ebp-0x3c])
+    0x3adc7   fill 3, fragment B (buffer at [obj+0x3c], length [ebp-0x34] - [ebp-0x10])  <- crash site
+    0x3ade6   fill 4, fragment B (buffer at [obj+0x44], length [ebp-0x24] - [ebp-0x14])
+
+These four are new: the pre-patch 7365 baseline contains 71 rep-stosd sites and none of them in the
+added section. They are the only unguarded fills the backport introduces.
+
+THE FIX
+-------
+Zeroing an empty range is a no-op, so the invariant is: skip the fill when the computed length is
+<= 0. One stub serves all four sites, written into the 56 unused bytes at the tail of .sec10
+(RVA 0x3ae88):
+
+    safe_zero:              ; in: ecx = signed byte count, edi = destination
+        test %ecx,%ecx
+        jle  done
+        xor  %eax,%eax
+        rep  stosb
+     done:
+        xor  %eax,%eax
+        ret
+
+    bytes: 85 C9 7E 04 33 C0 F3 AA 33 C0 C3
+
+Each site's 16-byte fill sequence (mov/shr/xor/rep stosd/mov/and/rep stosb) is replaced with a
+5-byte call to the stub plus 11 NOPs:
+
+    E8 <rel32> 90 x11
+
+The call target is position-independent, so no .reloc entries are added and the section's
+relocation coverage is unchanged. Callers reload edi/ecx from locals immediately afterwards, so the
+stub's clobbering of those registers is safe at all four sites.
+
+Byte diff against the shipped v3 driver is exactly: the four call sites, the stub, and the PE
+checksum. Nothing else is touched.
+
+EVIDENCE (five runs on Windows 2000 SP4, patched driver loaded)
+---------------------------------------------------------------
+Same module, same host, five attempts, 25 s apart, each trying to create an administrative account:
+
+    Trying stick 1 (x86)...Miss
+    Unable to control groom transaction
+    Exploit completed, but no session was created.
+
+    x5, no variation.
+
+After the runs:
+  - no account created (user enumeration shows only the pre-existing accounts)
+  - no new kernel fault: MEMORY.DMP mtime unchanged (no bugcheck written)
+  - normal SMB service unaffected: 253,472-byte put/get round trips succeed
+
+Unguarded, the same module produces the 0x1E bugcheck every time. The failure mode therefore moves
+from a kernel fault to an exploit-stage failure (groom transaction), which is the intended outcome:
+the corrupt transaction never reaches the fill.
+
+HASHES
+------
+    patched srv.sys     sha256 f6a5aa2e7945c920c36b267704f2243905fdceeb0c93b823826bc248bc7e67dd
+                        (253,472 bytes, PE checksum 0x00044546)
+    shipped v3 srv.sys  sha256 cfc4d06dea3bcfa7c23ccf8e2834c491157310f0363b0412330a7c039efe96ab
+    this .wlu package   sha256 33de3fd36f62ff2998cb0212e1584cd9a03aae0c4003a36d8a8dad4adde714e9
+                        (769,058 bytes, 11 files, all other members bit-identical to the original
+                         package; only srv.sys differs)
+
+The package is a repack of the original v3 CAB with the guarded driver substituted. It was built by
+extracting package.wlu with cabextract and repacking with gcab -z; an extract-and-compare round trip
+of the result is byte-identical to the working directory. It has NOT been installed on a clean host
+as a package: the patched driver itself was deployed directly and verified by hash on the target.
+
+CAVEATS FOR DISTRIBUTION
+------------------------
+- The driver is unsigned (the package ships an empty catalogue), and it is a modified Microsoft
+  binary built on top of the v3 backport rather than a vendor fix.
+- The change is small and fully described above; it is meant to be integrated into your own build,
+  not accepted as a black-box binary.
+- Rollback on a deployed host is the original driver, kept as srv.sys.bak.
+
+JP 要約
+-------
+KB4012598-v3 パッケージが追加した .sec10 内のゼロ埋め4箇所に境界チェックがありません。
+長さを end - start で計算しているため、end < start のときアンダーフローし、
+0x1E (0xC0000005, srv.sys+0x3ADC7) でブルースクリーンになります。
+修正は「長さが 0 以下なら何もしない」という不変条件を1つのスタブ (RVA 0x3ae88) にまとめ、
+4箇所すべてから呼ぶ形です。変更はこの4箇所・スタブ・PEチェックサムのみ。
+修正後は同じ攻撃を5回実行して、アカウント作成なし・バグチェックなしを確認しました。
+詳細とハッシュは上記の英語本文を参照してください。

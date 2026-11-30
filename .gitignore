@@ -1,0 +1,4 @@
+*.sys
+*.wlu
+*.dmp
+__pycache__/
