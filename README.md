@@ -97,6 +97,29 @@ guarded srv.sys      sha256 f6a5aa2e7945c920c36b267704f2243905fdceeb0c93b823826b
                      (253,472 bytes, PE checksum 0x00044546)
 ```
 
+## The rebuilt package
+
+`build_wlu.py` turns the KB4012598-v3 `.wlu` you already have into the guarded one: unpack the
+cabinet, patch `srv.sys`, repack, then unpack its own output and compare all eleven members. Every
+member except the driver must come back byte-identical or it fails.
+
+```bash
+python3 build_wlu.py package.wlu srv-guard-kb4012598-v3.wlu
+```
+
+Members keep their original timestamps and the replaced driver is stamped with a fixed value, so
+two builds of the same inputs are identical — checked, not assumed:
+
+```
+srv-guard-kb4012598-v3.wlu   769,058 bytes
+                             sha256 6cf1e1d53992f6ed429caaf74f55515576fd136686c2667455f7369868ffaddb
+```
+
+The built package is attached to the [release](../../releases) rather than committed here: it
+contains a modified Microsoft driver, which is not ours to redistribute from the tree. The script
+reproduces it from your own copy at any time.
+
+
 ## Evidence
 
 `evidence/guard_test5.log` — five consecutive `ms17_010_psexec` runs (TARGET 2, `windows/exec`
